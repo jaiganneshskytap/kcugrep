@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+
+import elasticsearch
+import argparse
+import sys
+import os
+import pkg_resources
+import time
+import datetime
+import dateparser
+import re
+import json
+import getpass
+import logging
+from string import Template
+from elasticsearch import helpers
+from signal import signal, SIGPIPE, SIG_DFL
+
+VERSION = pkg_resources.require("skygrep")[0].version
+
+CUSTOM_HEADERS = {
+  "User-Agent": "skygrep %s" % VERSION
+
+}
+
+SEARCH_TIMEOUT = '600s'
+DEFAULT_ENVIRONMENT="prod"
+# the elasticsearch search function returns at max the following results
+# and for a larger number of desired returns, multiple calls to search using search_after is required
+MAX_SINGLE_QUERY_ELASTICSEARCH_RESULTS  = 10000
+
+ENVIRONMENTS = {
+  "prod": "https://kibana.prod.skytap.com/elasticsearch",
+  "test": "https://kibana.test.skytap.com/elasticsearch",
+  "integ": "https://kibana.integ.skytap.com/elasticsearch",
+}
+
+# QUERY_BODY built with the following documentation
+# https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-range-query.html
+# https://www.elastic.co/guide/en/elasticsearch/reference/current/query-filter-context.html
+# https://discuss.elastic.co/t/query-string-with-range/85111
+# must use @timestamp instead of timestamp and lowercase true & false
+QUERY_BODY = {
+#   "sort":{"@timestamp": {"order": "asc", "unmapped_type": "boolean"}},
+  "query": {
+    "bool" : {
+      "must" : {
+        "query_string": { 
+          "analyze_wildcard": True, 
+          "default_operator": "AND", 
+          "allow_leading_wildcard": False, 
+          "query": "*"
+          }
+      },
+      "filter": {"range": { "@timestamp": { "gte" : "1458595366238", "lt" :  "1458595366238", 'format': 'epoch_millis' }}}
+    }
+  }
+}
+
+# for testing purposes, the follow will proform a similar search more manually
+# notice the time format difference
+# curl -X POST "localhost:9200/_search?pretty" -H 'Content-Type: application/json' -d'
+# {
+#   "size": "1000",
+#   "sort":{"@timestamp": {"order": "asc", "unmapped_type": "boolean"}},
+#   "query": {
+#     "bool" : {
+#       "must" : {
+#         "query_string": { 
+#           "analyze_wildcard": true,
+#           "default_operator": "AND", 
+#           "allow_leading_wildcard": false,
+#           "query": "kube*"
+#         }
+#       },
+#       "filter": {
+#         "range": { "@timestamp": { "gte" : "now-1d/d", "lt" :  "now/d"}}
+#       }
+#     }
+#   }
+# }
+# '
+
+DEFAULT_TEMPLATE_SEP='----------------------------------------------------------------------\n'
+DEFAULT_TEMPLATE_OLD='$message'
+DEFAULT_TEMPLATE_NEW='$timestamp $region:$host $service $severity $procid $msgid $structured_data $message'
+
+DEFAULT_ESCAPED_TOKENS = ['\\', '+', '-', '&&', '||', '!', '(', ')', '[', ']', '^', '"', '~', ':', '/', ' ']
+
+class TooManyResultsRequested(Exception):
+    pass
+
+def exit_error(s):
+    print("{0}: {1}".format(sys.argv[0], s))
+    sys.exit(1)
+
+def escape_string(s, special_tokens = DEFAULT_ESCAPED_TOKENS):
+    _s = s
+    for token in special_tokens:
+        _s = _s.replace(token, '\\' + token)
+    return _s
+
+class SkytapServiceQuery(object):
+    def __init__(self, prog_args):
+        self.service = prog_args.get("service")
+        self.host = prog_args.get("host")
+        self.context_string = prog_args.get("context_string")
+        self.severity = prog_args.get("severity")
+        self.region = prog_args.get("region")
+        self.environment = prog_args.get("environment")
+        self.expression = prog_args.get("expression")
+        self.advanced = prog_args.get("advanced")
+        # self.es_logs = prog_args.get("es_logs")
+
+        if self.expression:
+            self.expression = " ".join(self.expression)
+        else:
+            self.expression = "*"
+            # Set advanced to true so we don't quote the default glob here
+            self.advanced = True
+
+    @property
+    def lucene_string(self):
+        if self.advanced:
+            query = self.expression
+        else:
+            query = "\"{0}\"".format(escape_string(self.expression))
+
+        if self.service:
+            query = query + " AND service:{0}".format(escape_string(self.service))
+        if self.host:
+            query = query + " AND host:{0}".format(escape_string(self.host))
+        if self.severity:
+            query = query + " AND severity:{0}".format(escape_string(self.severity))
+        if self.region:
+            query = query + " AND region:{0}".format(escape_string(self.region))
+        # if not self.es_logs:
+           # query = query + " NOT service:elasticdatanlog NOT service:elasticmasternlog NOT service:elastictribenlog NOT host:/tuk1m1elastic(data|tribe|master)nlog[0-9].*/ NOT message:\"search_type\[QUERY_THEN_FETCH\]\""
+        if self.context_string:
+            # For environments where we are tokenizing ctx on slash
+            # we need to do some different escaping magic so they work like we expect
+            ctx_string_without_slashes = re.sub('/', ' ', self.context_string)
+            ctx_special_tokens = ['\\', '+', '-', '&&', '||', '!', '(', ')', '[', ']', '^', '"', '~', ':']
+
+            query = query + " AND ctx:({0})".format(escape_string(ctx_string_without_slashes, ctx_special_tokens))
+        return query
+
+def to_timestamp(dt):
+    return int((dt - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)).total_seconds() * 1000)
+
+def get_index_suffixes(start_time, end_time):
+    start_date, end_date = start_time.date(), end_time.date()
+    date = start_date
+    while date <= end_date:
+        next_month = datetime.date(year=date.year+1, month=1, day=1) if date.month == 12 else datetime.date(year=date.year, month=date.month+1, day=1)
+        end_of_month = next_month - datetime.timedelta(days=1)
+        if date.day == 1 and end_date >= end_of_month:
+            # ENG-56926 Produce a shorter index pattern if the whole month is being searched.
+            yield date.strftime('%Y.%m.*')
+            date = next_month
+        else:
+            yield date.strftime('%Y.%m.%d-*')
+            date = date + datetime.timedelta(days=1)
+
+def build_index_pattern(start_time, end_time, region=None, errors_index=False):
+    if errors_index:
+        colors = ['errors']
+    else:
+        # multiple color are likely no longer needed due to reindexing & aliasing, which can be done with zero downtime
+        # ENG-56926 - including all 3 colors was overloading the possible search time range
+        # https://www.elastic.co/blog/changing-mapping-with-zero-downtime
+        # colors = ['red', 'green', 'blue']
+        colors = ['green']
+    suffixes = list(get_index_suffixes(start_time, end_time))
+    if region:
+        if region.lower() in ['tuk1m1', 'tuk6m1', 'tuk5m1', 'tuk5r1']:
+            regions_to_search = [''] # this will only search the primary cluster - tuk5m1 and tuk5r1 are contained in the same cluster
+        else:
+            regions_to_search = [str(region + ":")] # this searches a remote cluster with the main cluster as the mediator
+    else:
+        regions_to_search = ['', '*:'] # '' will search the primary cluster and '*:' will search every other cluster
+    return ','.join('{0}nlog-{1}-{2}'.format(regions, color, suffix) for regions in regions_to_search for color in colors for suffix in suffixes)
+
+class SkyGrep(object):
+    def __init__(self, url, user, password, query, output_template, result_size, region=None, verbatim_output=False, default_or=False, scroll_search=False, no_separator=False):
+        self.user = user
+        self.password = password
+        self.query = query
+        self.output_template = Template(output_template) # output_template.decode('string_escape')
+        self.verbatim_output = verbatim_output
+        self.default_or = default_or
+        self.scroll_search = scroll_search
+        self.result_size = result_size
+        self.no_separator = no_separator
+        self.region = region
+        self.original_result_size = self.result_size
+        self.total_returned_results = 0
+        self.es = self.get_es_connection(url)
+
+    def __del__(self):
+        # this is useful to warning users if they are limiting the number of returned results due to --result-size
+        if self.original_result_size == self.total_returned_results:
+            print_red, print_white = "\033[1;31m", "\x1b[0m"
+            print("%s stderr: skygrep returned maximum number or requested results = %s. Increase the number of returned results using --result-size flag, which defaults to 10000. %s" %(print_red, self.total_returned_results, print_white), file=sys.stderr)
+
+    def get_es_connection(self, url):
+        es = elasticsearch.Elasticsearch([url], verify_certs=False, timeout=60*11, headers=CUSTOM_HEADERS)
+
+        # test connection
+        try:
+            es.info()
+        except elasticsearch.TransportError as te:
+            if te.status_code == 401:
+                if self.user and self.password:
+                    return self.get_es_connection_with_auth(url)
+                else:
+                    print("LDAP authorization required, please supply LDAP credentials.")
+                    self.user = raw_input("Username: ")
+                    self.password = getpass.getpass("Password: ")
+                    return self.get_es_connection_with_auth(url)
+            else:
+                exit_error('Couldn\'t connect to elasticsearch at {0}'.format(url))
+        except Exception:
+            exit_error('Couldn\'t connect to elasticsearch at {0}'.format(url))
+
+        return es
+        
+    def get_es_connection_with_auth(self, url):
+        retries = 3
+        while retries > 0:
+            es = elasticsearch.Elasticsearch([url], verify_certs=False, timeout=60*11, http_auth="{0}:{1}".format(self.user, self.password), headers=CUSTOM_HEADERS)
+
+            try:
+                es.info()
+            except elasticsearch.TransportError as te:
+                if te.status_code == 401:
+                    print("LDAP username or password was incorrect, please try again.")
+                    self.user = raw_input("Username: ")
+                    self.password = getpass.getpass("Password: ")
+                    retries -= 1
+                else:
+                    exit_error('Couldn\'t connect to elasticsearch at {0}'.format(url))
+            except Exception:
+                exit_error('Couldn\'t connect to elasticsearch at {0}'.format(url))
+            else:
+                return es
+
+        exit_error("Couldn\'t connect to elasticsearch at {0} with username {1}".format(url, self.user))
+
+    def query_body(self, start_time, end_time):
+        query_body = QUERY_BODY
+        query_body['query']['bool']['filter']['range']['@timestamp'] = { 'gte': to_timestamp(start_time), 'lte': to_timestamp(end_time), 'format': 'epoch_millis' }
+        query_body['query']['bool']['must']['query_string']['query'] = self.query
+        if self.default_or:
+            query_body['query']['bool']['must']['query_string']['default_operator'] = "OR"
+        # print(query_body)
+        return query_body
+
+    def search(self, start_time, end_time, index_pattern=None, errors_index=False):
+        index = index_pattern or build_index_pattern(start_time, end_time, self.region, errors_index=errors_index)
+        query = self.query_body(start_time, end_time)
+        if 'search_after' in query: # the sort syntax is slighly different when running search vs search_after
+            query['sort'] = [{"@timestamp": "asc"},{"service": "asc"}]
+        else:
+            query['sort'] = {'@timestamp': {'order': 'asc', 'unmapped_type': 'boolean'}}
+        try:
+            if not self.scroll_search:
+                if self.result_size <= MAX_SINGLE_QUERY_ELASTICSEARCH_RESULTS:
+                    query['size'] = self.result_size
+                else:
+                    query['size'] = MAX_SINGLE_QUERY_ELASTICSEARCH_RESULTS
+                search_results = self.es.search(index=index, body=query, timeout=SEARCH_TIMEOUT)    
+                self.result_size -= MAX_SINGLE_QUERY_ELASTICSEARCH_RESULTS # if this is a postive value later execute a search_after
+            else:
+                # https://elasticsearch-py.readthedocs.io/en/master/helpers.html#scan
+                # By default scan does not return results in any pre-determined order. To have a standard order in the returned documents
+                # (either by score or explicit sort definition) when scrolling, use preserve_order=True.
+                # This may be an expensive operation and will negate the performance benefits of using scan.
+
+                # this returns ALL hits, and the size parameter only changes the number returned per batch, not the total number of returned results
+                # this should not be used for standard user searches
+                search_results = elasticsearch.helpers.scan(self.es, query=query, preserve_order=True, raise_on_error=False)
+        # This will catch the error if skygrep returns to using the elasticsearch.helpers.scan API
+        except elasticsearch.helpers.ScanError as se: #this should only rarely happen here if there are no results returned and failures happen
+            print_red, print_white = "\033[1;31m" , "\x1b[0m"
+            print(print_red + "stderr: Elasticsearch " + str(se) + print_white, file=sys.stderr)
+        except elasticsearch.TransportError as te:
+            print("There was a problem executing your query.")
+            if te.status_code == 400 and te.error == "search_phase_execution_exception":
+                print("Does your query have a leading '?' or '*'? Please refactor it to not include a leading glob")
+            else:
+                raise te
+            exit(1)
+
+        if not self.scroll_search: #this does not pass errors if there are shard search failures
+            if search_results['hits']['total']['value'] == 0:
+                print_red, print_white = "\033[1;31m", "\x1b[0m"
+                print("%s stderr: no results matching the query were found in %d out of %d searched shards. %s" %(print_red, search_results['_shards']['successful'], search_results['_shards']['total'], print_white), file=sys.stderr)
+            if 'hits' in search_results and 'hits' in search_results['hits']:
+                self.total_returned_results += search_results['hits']['total']['value']
+                for hit in search_results['hits']['hits']:
+                    if '_source' in hit:
+                        if self.verbatim_output:
+                            print(json.dumps(hit))
+                        else:
+                            try:
+                                hit['_source']['timestamp'] = hit['_source']['@timestamp']
+                                print(self.output_template.substitute(**(hit['_source'])))
+                            except KeyError:
+                                # If the template fails because it is trying to sub in with a key that doesn't exit,
+                                # fallback to the old template
+                                if self.no_separator:
+                                    temp_template = DEFAULT_TEMPLATE_OLD
+                                else:
+                                    temp_template = DEFAULT_TEMPLATE_SEP+DEFAULT_TEMPLATE_OLD
+                                print(Template(temp_template).substitute(**(hit['_source'])))
+        else:
+            try:                    
+                for hit in search_results:
+                    if '_source' in hit:
+                        if self.verbatim_output:
+                            print(json.dumps(hit))
+                        else:
+                            hit['_source']['timestamp'] = hit['_source']['@timestamp']
+                            try:
+                                print(self.output_template.substitute(**(hit['_source'])))
+                            except KeyError:
+                                # If the template fails because it is trying to sub in with a key that doesn't exit,
+                                # fallback to the old template
+                                if self.no_separator:
+                                    temp_template = DEFAULT_TEMPLATE_OLD
+                                else:
+                                    temp_template = DEFAULT_TEMPLATE_SEP+DEFAULT_TEMPLATE_OLD
+                                print(Template(temp_template).substitute(**(hit['_source'])))
+                        sys.stdout.flush()
+            except elasticsearch.helpers.ScanError as se:
+                print_red, print_white = "\033[1;31m" , "\x1b[0m"
+                print(print_red + "stderr: Elasticsearch " + str(se) + print_white, file=sys.stderr)
+            except elasticsearch.TransportError as te:
+                print("There was a problem executing your query.")
+                if te.status_code == 400 and te.error == "search_phase_execution_exception":
+                    print("Does your query have a leading '?' or '*'? Please refactor it to not include a leading glob")
+                else:
+                    raise te
+                exit(1)
+
+        # implement search after to recursively call self.search when more than 10000 logs are requested
+        # which is the elasticsearch default maximum
+        # https://www.elastic.co/guide/en/elasticsearch/reference/current/search-request-body.html#request-body-search-search-after
+        if not self.scroll_search and self.result_size > 0:
+            # this could drop a log if there are two identical logs at identical times every 10k logs
+            # the tiebreaker must be a keyword field, and currently only service is a keyword field
+            try:
+                query['search_after'] = [search_results['hits']['hits'][-1]['sort'][0], search_results['hits']['hits'][-1]['_source']['host']]
+                self.search(start_time, end_time, index_pattern=index_pattern)
+            except IndexError:
+                # the last search_results['hits']['hits'] = [] and will throw an index error
+                pass
+
+    def count(self, start_time, end_time, index_pattern=None, errors_index=False):
+        index = index_pattern or build_index_pattern(start_time, end_time, self.region, errors_index=errors_index)
+        query = self.query_body(start_time, end_time)
+        cnt = self.es.count(index=index, body=query)
+        if self.verbatim_output:
+            print(json.dumps(cnt))
+        else:
+            print(cnt['count'])
+
+    def follow(self, start_time, index_pattern=None, errors_index=False):
+        cur_ts = start_time
+
+        while True:
+            old_ts = cur_ts
+            cur_ts = datetime.datetime.now(datetime.timezone.utc)
+
+            try:
+                self.search(old_ts, cur_ts, index_pattern=index_pattern, errors_index=errors_index)
+                time.sleep(5)
+                self.result_size = 10000
+            except KeyboardInterrupt:
+                sys.exit(0)   
+
+
+def main():
+    # Ignore SIGPIPE so we don't throw exceptions when piping
+    signal(SIGPIPE,SIG_DFL)
+
+    description_text = ("skygrep searches nlog elasticsearch cluster for matching text.")
+
+    help_text = ('\033[1mSkygrep tips:\033[0m\n'
+                'By default, skygrep searches prod nlog, with a timeframe of 30s ago to now.\n'
+                'You can change that behavior with the -E/--environment (or -U/--url) and the various date switches described above.\n'
+                'You will recieve a stderr message in red text if elasticsearch does not succeed in querying every shard'
+                'By default now, Skygrep will automatically escape special characters in your search string (if you had previously used the magic braces behvaior, it is like that all the time now)\n\n'
+                
+                '\033[1mSimple Examples:\033[0m\n'
+                '\tskygrep -E test -N --service wfe -s "3 days ago" -e "1 day ago" "health" \n'
+                'search the test environment without the separator (-N) for logs containing "health" that happened between the time 3 days ago to 1 day ago in the "wfe" service\n'
+                '\tskygrep --index-pattern nlog-errors* -s "5 hours ago" "kube"\n'
+                'search error logs for "kube" over the last 5 hours\n'
+                '\tskygrep -s "10 minutes ago" --follow "GET"\n'
+                'this will return the last 10 minutes as well as repeatedly query every 5 seconds for new logs that appeared in the last 5 seconds\n\n'
+
+                '\033[1mAND and OR logical operators with --advanced (-A):\033[0m\n'
+                '\tskygrep "wfe health"\n'
+                'searches for the string "wfe health" and returns no results because that exact string does not exist in the logs\n'
+                '\tskygrep -A "wfe health"\n'
+                'searches for logs that contain both the strings "wfe" AND "health" because the default logic is set to AND\n'
+                '\tskygrep --default-or -A "wfe health"\n'
+                'searches for "wfe" OR "health". This will likely rank logs with both more highly\n'
+                '\tskygrep -s "5 hours ago" -A "("Processing" AND ("with" OR "HTML") NOT "wfe")"\n'
+                'the advanced flag along with () allows for fine tuning logic\n'
+                '\tskygrep -s "10 hours ago" -A \'message:"Unknown MySQL server host" AND region:(tuk1m1 OR lon1r1) AND NOT service:nexus\'\n'
+                'specific fields can be targeted in an advanced search\n'
+                '\tskygrep -A \'facility:"security/authorization" root\'\n'
+                'this allows for selection of auth/authpriv logs\n'
+                '\tskygrep --service wfe --start-time "6 hours ago" -A "("a6b8a38a8f1c6491a4d9c26afb488efe" AND (("Parameters" AND "runstate") OR ("PUT" AND "Started")) NOT "health")"\n'
+                'where a6b8a38a8f1c6491a4d9c26afb488efe is the ID of the sharing portal,\n'
+                'i.e.: https://cloud.skytap.com/vms/a6b8a38a8f1c6491a4d9c26afb488efe/desktops\n'
+                'See the following for further details on lucene query strings used in the last 2 examples\n'
+                'https://lucene.apache.org/core/2_9_4/queryparsersyntax.html\n\n'
+
+
+                'Upgrade your skygrep with: pip install git+ssh://git@github.com/skytap/skygrep.git'
+                )
+
+
+    parser = argparse.ArgumentParser(description=description_text, formatter_class=argparse.RawDescriptionHelpFormatter, epilog=help_text)
+    parser.add_argument("-E", "--environment", help="search logs on particular environment (default is prod)", choices=ENVIRONMENTS.keys(), default=DEFAULT_ENVIRONMENT)
+    parser.add_argument("-U", "--url", help="URL of elasticsearch. Useful for jenga stacks")
+    parser.add_argument("-u", "--user", help="User to connect to elasticsearch as")
+    parser.add_argument("-p", "--password", help="password for connecting to elasticsearch (for use with --user)")
+    parser.add_argument("-N", "--no-separator", help="no separator between log messages", action="store_true")
+    parser.add_argument("-c", "--count", help="return the count of results, instead of the results themselves, less taxing if text isn't needed", action="store_true")
+    parser.add_argument('-v', "--version", action='version', version="%(prog)s " + VERSION)
+    parser.add_argument("-t", "--output-template", help="advanced option to change the format of the returned results")
+
+
+    date_group = parser.add_argument_group("Date range arguments")
+    date_group.add_argument("-s", "--start-time", help="set log search interval, start time, by default '30 seconds ago'. Can be used to narrow down issues using '9 days ago', 'August 14, 2015 20', or '21 July 2013 10:15 pm' with timezone always being assumed UTC")
+    date_group.add_argument("-e", "--end-time", help="set log search interval, end time, by default now or can be used to narrow down logs with '8 days ago'")
+    date_group.add_argument("-d", "--day", help="search particular day, say 'March 15' (conflics with start-time and end-time)")
+    date_group.add_argument("-f", "--follow", help="produces repeating queries every 5 seconds using the defined --result-size. Can be used with start-time, but not end-time, day options, or scroll search", action="store_true")
+
+    query_group = parser.add_argument_group("Query arguments", "For most (except severity) you can specify wildcards containg * and ?")
+    query_group.add_argument("-Y", "--service", "--svc", help="search for particular service logs")
+    query_group.add_argument("-H", "--host", help="search for particular hostname")
+    query_group.add_argument("-C", "--context-string", "--ctx", help="search for logs with particular context")
+    query_group.add_argument("-S", "--severity", "--sev", help="search for logs with severity", choices=["alert", "crit", "err", "warn", "notice", "info", "debug"])
+    query_group.add_argument("-R", "--region", default=None, help="search for logs in specific region")
+
+    advanced_group = parser.add_argument_group("Advanced feature arguments", "Utility flags for nlog developers")
+    
+    advanced_group.add_argument('-A', "--advanced", action="store_true", default=False, help="Turn on advanced querying using lucene query syntax (strings unescaped by default)."
+                                " This allows for more complicated logic, and can search for words independantly instead of as a single string. See examples for more detail")
+    advanced_group.add_argument('--default-or', action="store_true", default=False, dest="default_or", help="Use OR as the default operator instead of AND")
+    advanced_group.add_argument('--errors-index', action="store_true", default=False, dest="errors_index", help="Search the nlog-errors index (longer retention, but only includes err and crit logs)")
+    advanced_group.add_argument('--index-pattern', default=None, dest="index_pattern", help="Change the pattern for the indices to search (example: --index-pattern 'nlog-errors*,*:nlog-errors*').")
+    advanced_group.add_argument("-V", "--verbatim-output", help="returned the results as the verbatim json", action="store_true")
+    
+    advanced_group.add_argument("--result-size", type=int, default=10000, help="Maximum number of logs to return, by default '10000' and can be increased much further as needed")
+
+    # Because scroll help="returns ALL hits Returns ALL hits for the time range specified", this is suppressed but still useable if someone needs it
+    # https://www.elastic.co/guide/en/elasticsearch/reference/current/search-request-body.html#request-body-search-scroll
+    # Scrolling is not intended for real time user requests, but rather for processing large amounts of data, e.g. in order to reindex the contents of one index into a new index with a different configuration.
+    advanced_group.add_argument('--scroll-search', action="store_true", default=False, help=argparse.SUPPRESS, dest="scroll_search")
+    query_group.add_argument("expression", help="lucene query string that will be AND'ed to all existing filters (https://lucene.apache.org/core/2_9_4/queryparsersyntax.html)", nargs='*')
+    prog_args = parser.parse_args()
+
+    es_trace = logging.getLogger("elasticsearch.trace")
+    es_trace.setLevel(logging.INFO)
+    es_trace.addHandler(logging.FileHandler("{0}/.skygrep_es_trace.log".format(os.getenv("HOME", "/tmp")), mode='w'))
+    logging.captureWarnings(True)
+    logging.basicConfig(filename="{0}/.skygrep.log".format(os.getenv("HOME", "/tmp")), level=logging.WARNING, filemode='w')
+
+    query = SkytapServiceQuery(vars(prog_args))
+
+
+    if prog_args.no_separator:
+        output_template = DEFAULT_TEMPLATE_NEW
+    else:
+        if prog_args.output_template is None:
+            output_template = DEFAULT_TEMPLATE_SEP + DEFAULT_TEMPLATE_NEW
+        else:
+            output_template= prog_args.output_template
+
+    if prog_args.url and prog_args.environment != DEFAULT_ENVIRONMENT:
+        exit_error('--url parameter conflicts with --environment')
+    elif prog_args.url:
+        url = prog_args.url
+    else:
+        url = ENVIRONMENTS[prog_args.environment]
+
+    if prog_args.day and (prog_args.start_time or prog_args.end_time or prog_args.follow):
+        exit_error('--day parameter conflicts with --start-time, --end-time and --follow')
+
+    if prog_args.follow and (prog_args.day or prog_args.end_time):
+        exit_error('--follow parameter conflicts with --day and --end-time')
+
+    if prog_args.index_pattern and prog_args.errors_index:
+        exit_error('--index-pattern parameter conflicts with --errors-index')
+
+    if prog_args.day:
+        day = dateparser.parse(prog_args.day, settings={'TIMEZONE': 'UTC', 'RETURN_AS_TIMEZONE_AWARE': True})
+        if not day:
+            exit_error('couldn\'t parse --day parameter {0}'.format(prog_args.day))
+
+        start_time = datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
+        end_time = start_time + datetime.timedelta(days=1)
+    else:
+        if not prog_args.start_time:
+            prog_args.start_time = '30 seconds ago'
+        if not prog_args.end_time:
+            prog_args.end_time = 'now'
+
+        start_time = dateparser.parse(prog_args.start_time, settings={'TIMEZONE': 'UTC', 'RETURN_AS_TIMEZONE_AWARE': True})
+        if not start_time:
+            exit_error('couldn\'t parse --start-time parameter {0}'.format(prog_args.start_time))
+
+        end_time = dateparser.parse(prog_args.end_time, settings={'TIMEZONE': 'UTC', 'RETURN_AS_TIMEZONE_AWARE': True})
+        if not end_time:
+            exit_error('couldn\'t parse --end-time parameter {0}'.format(prog_args.end_time))
+
+    if prog_args.user and not prog_args.password:
+        password = getpass.getpass("Please enter password: ")
+    else:
+        password = prog_args.password
+
+    if prog_args.follow:
+        prog_args.scroll_search = False
+
+    skyg = SkyGrep(url, prog_args.user, password, query.lucene_string, output_template, prog_args.result_size, prog_args.region, prog_args.verbatim_output, prog_args.default_or, prog_args.scroll_search, prog_args.no_separator)
+
+    if prog_args.follow:
+        skyg.follow(start_time, index_pattern=prog_args.index_pattern, errors_index=prog_args.errors_index)
+    elif prog_args.count:
+        skyg.count(start_time, end_time, index_pattern=prog_args.index_pattern, errors_index=prog_args.errors_index)
+    else:
+        skyg.search(start_time, end_time, index_pattern=prog_args.index_pattern, errors_index=prog_args.errors_index)
+
+    sys.exit(0)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

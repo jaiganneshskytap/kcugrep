@@ -1,0 +1,13 @@
+Metadata-Version: 1.2
+Name: skygrep
+Version: 0.71
+Summary: Grep skytap logs
+Home-page: UNKNOWN
+Author: Skytap
+License: UNKNOWN
+Description: UNKNOWN
+Platform: UNKNOWN
+Classifier: Programming Language :: Python :: 3
+Classifier: License :: Other/Proprietary
+Classifier: Operating System :: OS Independent
+Requires-Python: >=3.5

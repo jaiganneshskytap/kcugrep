@@ -1,0 +1,8 @@
+setup.py
+skygrep
+skygrep.egg-info/PKG-INFO
+skygrep.egg-info/SOURCES.txt
+skygrep.egg-info/dependency_links.txt
+skygrep.egg-info/not-zip-safe
+skygrep.egg-info/requires.txt
+skygrep.egg-info/top_level.txt
